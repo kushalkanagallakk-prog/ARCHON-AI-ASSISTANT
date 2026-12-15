@@ -2,6 +2,8 @@ package com.archon.aiassistant
 
 import android.Manifest
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.MediaRecorder
 import android.os.Build
@@ -29,6 +31,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,9 +63,28 @@ private fun ArchonApp() {
     var sampleCount by remember { mutableIntStateOf(prefs.getInt("samples", 0)) }
     var configured by remember { mutableStateOf(prefs.getBoolean("configured", false)) }
     var recording by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("Your assistant, your rules.") }
+    val runtimePrefs = remember { context.getSharedPreferences("archon_runtime", 0) }
+    var status by remember { mutableStateOf(runtimePrefs.getString("assistant_status", "Your assistant, your rules.") ?: "Your assistant, your rules.") }
+    var accessKey by remember { mutableStateOf(SecureKeyStore(context).readPicovoiceKey().orEmpty()) }
     var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
     var page by remember { mutableStateOf(false) }
+
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(receiverContext: android.content.Context?, intent: Intent?) {
+                intent?.getStringExtra(AssistantService.EXTRA_STATUS)?.let { status = it }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(AssistantService.ACTION_STATUS),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        onDispose {
+            try { context.unregisterReceiver(receiver) } catch (_: Exception) {}
+        }
+    }
 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
@@ -206,7 +228,7 @@ private fun ArchonApp() {
                         prefs.edit().putBoolean("configured", false).apply()
                     }, modifier = Modifier.fillMaxWidth()) { Text("Edit voice setup") }
                     Spacer(Modifier.weight(1f))
-                    Text("Microphone stays active only while the foreground assistant service is running. Wake-word detection is not integrated yet.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
+                    Text("The wake-word engine listens locally in the foreground service. Command speech recognition starts only after your wake phrase.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
                 }
                 if (page) {
                     Surface(color = Panel, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
@@ -214,7 +236,38 @@ private fun ArchonApp() {
                             Text("ARCHON SETTINGS", color = Cyan, fontWeight = FontWeight.Bold)
                             Text("Wake phrase: ${phrase.ifBlank { "Not set" }}", modifier = Modifier.padding(top = 8.dp))
                             Text("Voice samples: $sampleCount / 3", color = Color(0xFF9AA8C1))
-                            Text("Online AI: provider connection not configured yet.", color = Color(0xFF9AA8C1))
+                            Text(
+                                "Custom wake-word detection needs a Picovoice AccessKey. Create a free developer account at console.picovoice.ai.",
+                                color = Color(0xFF9AA8C1),
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(top = 10.dp, bottom = 8.dp)
+                            )
+                            OutlinedTextField(
+                                value = accessKey,
+                                onValueChange = { accessKey = it },
+                                label = { Text("Picovoice AccessKey") },
+                                placeholder = { Text("Paste your AccessKey") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                onClick = {
+                                    try {
+                                        if (accessKey.isBlank()) {
+                                            SecureKeyStore(context).clearPicovoiceKey()
+                                            status = "AccessKey removed"
+                                        } else {
+                                            SecureKeyStore(context).savePicovoiceKey(accessKey.trim())
+                                            status = "AccessKey saved securely. Start ARCHON."
+                                        }
+                                    } catch (_: Exception) {
+                                        status = "Could not securely save the AccessKey"
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+                            ) { Text("SAVE ACCESSKEY") }
+                            Text("The key is encrypted on this device. Wake phrase model creation needs internet once; detection then runs on-device.", color = Color(0xFF9AA8C1), fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
                         }
                     }
                 }
