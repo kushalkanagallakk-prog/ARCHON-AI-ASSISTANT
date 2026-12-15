@@ -46,6 +46,8 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
     private var modelFile: File? = null
     private var pendingSpeech: Pair<String, (() -> Unit)?>? = null
     private var speechContinuation: (() -> Unit)? = null
+    private var lastStatus = "Assistant stopped"
+    private var preserveStopStatus = false
 
     override fun onCreate() {
         super.onCreate()
@@ -75,8 +77,7 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
         if (running.compareAndSet(false, true)) {
             accessKey = SecureKeyStore(this).readPicovoiceKey().orEmpty()
             if (accessKey.isBlank()) {
-                updateStatus("Add your Picovoice AccessKey in ARCHON Settings")
-                stopSelf()
+                stopWithStatus("Add your Picovoice AccessKey in ARCHON Settings")
                 return START_NOT_STICKY
             }
             prepareWakeModel()
@@ -107,8 +108,7 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
             } catch (_: Exception) {
                 file.delete()
                 handler.post {
-                    updateStatus("Wake phrase setup failed. Check your AccessKey and internet.")
-                    stopSelf()
+                    stopWithStatus("Wake phrase setup failed. Check your AccessKey and internet.")
                 }
             }
         }
@@ -125,8 +125,7 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
                 .setErrorCallback { error ->
                     handler.post {
                         if (running.get()) {
-                            updateStatus("Wake engine error: ${error.message ?: "audio failure"}")
-                            stopSelf()
+                            stopWithStatus("Wake engine error: ${error.message ?: "audio failure"}")
                         }
                     }
                 }
@@ -138,8 +137,7 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
             updateStatus("Listening for “$wakePhrase”")
         } catch (_: Exception) {
             releaseWakeEngine()
-            updateStatus("Could not start wake-word engine. Check microphone access.")
-            stopSelf()
+            stopWithStatus("Could not start wake-word engine. Check microphone access.")
         }
     }
 
@@ -357,7 +355,14 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
                 .build()
         }
 
+    private fun stopWithStatus(message: String) {
+        preserveStopStatus = true
+        updateStatus(message)
+        stopSelf()
+    }
+
     private fun updateStatus(message: String) {
+        lastStatus = message
         getSharedPreferences("archon_runtime", MODE_PRIVATE).edit()
             .putString("assistant_status", message).apply()
         try {
@@ -381,7 +386,10 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
         tts?.stop()
         tts?.shutdown()
         tts = null
-        updateStatus("Assistant stopped")
+        val finalStatus = if (preserveStopStatus) lastStatus else "Assistant stopped"
+        getSharedPreferences("archon_runtime", MODE_PRIVATE).edit()
+            .putString("assistant_status", finalStatus).apply()
+        sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName).putExtra(EXTRA_STATUS, finalStatus))
         super.onDestroy()
     }
 
