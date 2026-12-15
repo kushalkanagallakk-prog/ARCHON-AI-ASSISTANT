@@ -1,13 +1,13 @@
 package com.archon.aiassistant
 
-import ai.picovoice.porcupine.Porcupine
-import ai.picovoice.porcupine.PorcupineManager
-import ai.picovoice.porcupine.PorcupineManagerCallback
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -18,7 +18,12 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import java.io.File
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.KeywordSpotter
+import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import com.k2fsa.sherpa.onnx.OnlineStream
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -26,24 +31,21 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * ARCHON listening state machine:
- * Porcupine continuously detects the custom wake phrase on-device.
- * Only after a wake event do we briefly use Android speech-to-text for one command.
- * The recognizer is never looped to detect the wake phrase.
+ * Local sherpa-onnx keyword spotting runs on one AudioRecord stream.
+ * Android speech recognition is opened only after a wake phrase, for one command.
  */
 class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitListener {
     private val handler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
-    private val modelExecutor = Executors.newSingleThreadExecutor()
-
-    private var wakeManager: PorcupineManager? = null
+    private val audioExecutor = Executors.newSingleThreadExecutor()
+    private var spotter: KeywordSpotter? = null
+    @Volatile private var wakeLoopActive = false
+    @Volatile private var commandActive = false
+    @Volatile private var activeRecord: AudioRecord? = null
     private var commandRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var commandActive = false
     private var wakePhrase = "hey archon"
-    private var accessKey = ""
-    private var modelFile: File? = null
     private var pendingSpeech: Pair<String, (() -> Unit)?>? = null
     private var speechContinuation: (() -> Unit)? = null
     private var lastStatus = "Assistant stopped"
@@ -63,92 +65,112 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notification = buildNotification("Starting wake-word engine…")
+        val notification = buildNotification("Loading offline wake-word model…")
         if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+            startForeground(NOTIFICATION_ID, notification,
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else startForeground(NOTIFICATION_ID, notification)
 
         if (running.compareAndSet(false, true)) {
-            accessKey = SecureKeyStore(this).readPicovoiceKey().orEmpty()
-            if (accessKey.isBlank()) {
-                stopWithStatus("Add your Picovoice AccessKey in ARCHON Settings")
-                return START_NOT_STICKY
+            try {
+                val modelDir = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+                val model = OnlineModelConfig(
+                    transducer = OnlineTransducerModelConfig(
+                        encoder = "$modelDir/encoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+                        decoder = "$modelDir/decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+                        joiner = "$modelDir/joiner-epoch-12-avg-2-chunk-16-left-64.onnx"
+                    ),
+                    tokens = "$modelDir/tokens.txt",
+                    modelType = "zipformer2",
+                    numThreads = 2,
+                    provider = "cpu"
+                )
+                spotter = KeywordSpotter(
+                    assetManager = assets,
+                    config = KeywordSpotterConfig(
+                        featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                        modelConfig = model,
+                        keywordsScore = 1.5f,
+                        keywordsThreshold = 0.35f
+                    )
+                )
+                startWakeEngine()
+            } catch (error: Exception) {
+                stopWithStatus("Offline wake engine failed to load: ${error.message ?: "model error"}")
             }
-            prepareWakeModel()
         }
         return START_NOT_STICKY
     }
 
-    private fun prepareWakeModel() {
-        val file = File(filesDir, "archon-wake-word.ppn")
-        modelFile = file
-        val profile = getSharedPreferences("archon_profile", MODE_PRIVATE)
-        val savedModelPhrase = profile.getString("wake_model_phrase", null)
-        if (file.exists() && file.length() > 0L && savedModelPhrase == wakePhrase) {
-            startWakeEngine()
-            return
-        }
-
-        updateStatus("Creating your custom wake phrase model…")
-        modelExecutor.execute {
-            try {
-                file.delete()
-                Porcupine.trainWakeWordFromPhrase(accessKey, file.absolutePath, "en", wakePhrase)
-                if (!file.exists() || file.length() == 0L) {
-                    throw IllegalStateException("Wake-word model file was not created")
-                }
-                profile.edit().putString("wake_model_phrase", wakePhrase).apply()
-                handler.post { if (running.get()) startWakeEngine() }
-            } catch (_: Exception) {
-                file.delete()
-                handler.post {
-                    stopWithStatus("Wake phrase setup failed. Check your AccessKey and internet.")
-                }
+    private fun startWakeEngine() {
+        if (!running.get() || commandActive || wakeLoopActive) return
+        try {
+            val minBytes = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBytes <= 0) throw IllegalStateException("Unsupported microphone format")
+            val record = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBytes * 2, SAMPLE_RATE)
+            )
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                record.release()
+                throw IllegalStateException("Microphone initialization failed")
             }
+            val stream = spotter?.createStream(wakePhrase.uppercase(Locale.ROOT))
+                ?: throw IllegalStateException("Wake model is not loaded")
+            record.startRecording()
+            activeRecord = record
+            wakeLoopActive = true
+            updateStatus("Listening offline for “$wakePhrase”")
+            audioExecutor.execute { processWakeAudio(record, stream) }
+        } catch (error: Exception) {
+            wakeLoopActive = false
+            stopWithStatus("Microphone could not start: ${error.message ?: "audio error"}")
         }
     }
 
-    private fun startWakeEngine() {
-        if (!running.get() || commandActive || wakeManager != null) return
-        val keywordFile = modelFile ?: return
+    private fun processWakeAudio(record: AudioRecord, stream: OnlineStream) {
+        val buffer = ShortArray(SAMPLE_RATE / 10)
         try {
-            val manager = PorcupineManager.Builder()
-                .setAccessKey(accessKey)
-                .setKeywordPath(keywordFile.absolutePath)
-                .setSensitivity(0.65f)
-                .setErrorCallback { error ->
-                    handler.post {
-                        if (running.get()) {
-                            stopWithStatus("Wake engine error: ${error.message ?: "audio failure"}")
-                        }
+            while (running.get() && wakeLoopActive && !commandActive) {
+                val count = record.read(buffer, 0, buffer.size)
+                if (count <= 0) continue
+                val samples = FloatArray(count) { buffer[it] / 32768.0f }
+                stream.acceptWaveform(samples, SAMPLE_RATE)
+                val kws = spotter ?: break
+                while (kws.isReady(stream)) {
+                    kws.decode(stream)
+                    val detected = kws.getResult(stream).keyword
+                    if (detected.isNotBlank()) {
+                        kws.reset(stream)
+                        handler.post { onWakePhraseDetected() }
+                        return
                     }
                 }
-                .build(this, PorcupineManagerCallback {
-                    handler.post { onWakePhraseDetected() }
-                })
-            wakeManager = manager
-            manager.start()
-            updateStatus("Listening for “$wakePhrase”")
+            }
         } catch (_: Exception) {
-            releaseWakeEngine()
-            stopWithStatus("Could not start wake-word engine. Check microphone access.")
+            if (running.get() && wakeLoopActive) {
+                handler.post { stopWithStatus("Offline wake listener stopped unexpectedly") }
+            }
+        } finally {
+            try { stream.release() } catch (_: Exception) {}
+            try { record.stop() } catch (_: Exception) {}
+            try { record.release() } catch (_: Exception) {}
+            if (activeRecord === record) activeRecord = null
         }
     }
 
     private fun onWakePhraseDetected() {
         if (!running.get() || commandActive) return
         commandActive = true
-        releaseWakeEngine()
+        wakeLoopActive = false
+        try { activeRecord?.stop() } catch (_: Exception) {}
         updateStatus("Wake phrase detected")
-        speak("Yes, I'm listening") {
-            startCommandRecognition()
-        }
+        speak("Yes, I'm listening") { startCommandRecognition() }
     }
 
     private fun startCommandRecognition() {
@@ -167,7 +189,7 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             }
             updateStatus("Listening for your command")
@@ -191,9 +213,8 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
     private fun executeCommand(rawCommand: String) {
         val command = normalize(rawCommand)
         when {
-            command.contains("stop listening") || command.contains("turn off assistant") -> {
+            command.contains("stop listening") || command.contains("turn off assistant") ->
                 speak("Stopping ARCHON") { stopSelf() }
-            }
             command.contains("time") -> {
                 val time = DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault()).format(Date())
                 speak("The time is $time") { resumeWakeListening() }
@@ -221,8 +242,8 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
             key.contains("phone") || key.contains("dialer") -> listOf("com.google.android.dialer", "com.android.dialer")
             else -> emptyList()
         }
-        val launchIntent = packages.firstNotNullOfOrNull { targetPackage ->
-            try { packageManager.getLaunchIntentForPackage(targetPackage) } catch (_: Exception) { null }
+        val launchIntent = packages.firstNotNullOfOrNull { target ->
+            try { packageManager.getLaunchIntentForPackage(target) } catch (_: Exception) { null }
         }
         if (launchIntent == null) {
             speak("I couldn't find $name on this phone") { resumeWakeListening() }
@@ -233,9 +254,7 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
             startActivity(launchIntent)
             speak("Opening $name") { resumeWakeListening() }
         } catch (_: Exception) {
-            speak("Android did not allow me to open $name from the background") {
-                resumeWakeListening()
-            }
+            speak("Android did not allow me to open $name from the background") { resumeWakeListening() }
         }
     }
 
@@ -254,12 +273,8 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
 
     private fun speakNow(message: String, afterSpeech: (() -> Unit)?) {
         speechContinuation = afterSpeech
-        val result = tts?.speak(
-            message,
-            TextToSpeech.QUEUE_FLUSH,
-            null,
-            "archon-${System.currentTimeMillis()}"
-        ) ?: TextToSpeech.ERROR
+        val result = tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null,
+            "archon-${System.currentTimeMillis()}") ?: TextToSpeech.ERROR
         if (result == TextToSpeech.ERROR) {
             val continuation = speechContinuation
             speechContinuation = null
@@ -294,9 +309,7 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
         if (queued != null) speakNow(queued.first, queued.second)
     }
 
-    override fun onReadyForSpeech(params: Bundle?) {
-        updateStatus("Listening for your command")
-    }
+    override fun onReadyForSpeech(params: Bundle?) { updateStatus("Listening for your command") }
     override fun onBeginningOfSpeech() {}
     override fun onRmsChanged(rmsdB: Float) {}
     override fun onBufferReceived(buffer: ByteArray?) {}
@@ -308,11 +321,8 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
         val transcript = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull().orEmpty()
         destroyCommandRecognizer()
-        if (transcript.isBlank()) {
-            finishCommandWithMessage("I didn't catch that. Say your wake phrase again.")
-        } else {
-            executeCommand(transcript)
-        }
+        if (transcript.isBlank()) finishCommandWithMessage("I didn't catch that. Please say your wake phrase again.")
+        else executeCommand(transcript)
     }
 
     override fun onError(error: Int) {
@@ -323,36 +333,18 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
     }
 
     private fun destroyCommandRecognizer() {
-        try {
-            commandRecognizer?.cancel()
-            commandRecognizer?.destroy()
-        } catch (_: Exception) {}
+        try { commandRecognizer?.cancel(); commandRecognizer?.destroy() } catch (_: Exception) {}
         commandRecognizer = null
     }
 
-    private fun releaseWakeEngine() {
-        val manager = wakeManager ?: return
-        wakeManager = null
-        try { manager.stop() } catch (_: Exception) {}
-        try { manager.delete() } catch (_: Exception) {}
-    }
-
     private fun buildNotification(message: String): Notification =
-        if (Build.VERSION.SDK_INT >= 26) {
-            Notification.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("ARCHON is active")
-                .setContentText(message)
-                .setOngoing(true)
-                .build()
-        } else {
+        if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("ARCHON is active").setContentText(message).setOngoing(true).build()
+        else {
             @Suppress("DEPRECATION")
-            Notification.Builder(this)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("ARCHON is active")
-                .setContentText(message)
-                .setOngoing(true)
-                .build()
+            Notification.Builder(this).setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("ARCHON is active").setContentText(message).setOngoing(true).build()
         }
 
     private fun stopWithStatus(message: String) {
@@ -365,27 +357,23 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
         lastStatus = message
         getSharedPreferences("archon_runtime", MODE_PRIVATE).edit()
             .putString("assistant_status", message).apply()
-        try {
-            getSystemService(NotificationManager::class.java)
-                .notify(NOTIFICATION_ID, buildNotification(message))
-        } catch (_: Exception) {}
-        sendBroadcast(
-            Intent(ACTION_STATUS)
-                .setPackage(packageName)
-                .putExtra(EXTRA_STATUS, message)
-        )
+        try { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(message)) } catch (_: Exception) {}
+        sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName).putExtra(EXTRA_STATUS, message))
     }
 
     override fun onDestroy() {
         running.set(false)
-        modelExecutor.shutdownNow()
-        releaseWakeEngine()
+        wakeLoopActive = false
+        try { activeRecord?.stop() } catch (_: Exception) {}
         destroyCommandRecognizer()
+        try { spotter?.release() } catch (_: Exception) {}
+        spotter = null
         pendingSpeech = null
         speechContinuation = null
         tts?.stop()
         tts?.shutdown()
         tts = null
+        audioExecutor.shutdownNow()
         val finalStatus = if (preserveStopStatus) lastStatus else "Assistant stopped"
         getSharedPreferences("archon_runtime", MODE_PRIVATE).edit()
             .putString("assistant_status", finalStatus).apply()
@@ -400,5 +388,6 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
         const val EXTRA_STATUS = "assistant_status"
         private const val CHANNEL = "archon_assistant"
         private const val NOTIFICATION_ID = 42
+        private const val SAMPLE_RATE = 16000
     }
 }
