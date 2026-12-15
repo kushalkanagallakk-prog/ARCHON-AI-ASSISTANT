@@ -62,7 +62,7 @@ private fun ArchonApp() {
     var sampleCount by remember { mutableIntStateOf(prefs.getInt("samples", 0)) }
     var configured by remember { mutableStateOf(prefs.getBoolean("configured", false)) }
     var enrolling by remember { mutableStateOf(false) }
-    val enrollmentSentences = listOf("Where are you?", "Please open YouTube.", "Hello, this is my voice.")
+    val enrollmentSentences = listOf("Where are you right now? Please tell me your location.", "Please open YouTube and play my favorite video.", "Hello, this is my voice and I am using ARCHON.")
     val scope = rememberCoroutineScope()
     val runtimePrefs = remember { context.getSharedPreferences("archon_runtime", 0) }
     var status by remember { mutableStateOf(runtimePrefs.getString("assistant_status", "Your assistant, your rules.") ?: "Your assistant, your rules.") }
@@ -175,7 +175,7 @@ private fun ArchonApp() {
                                 enrolling = true
                                 scope.launch {
                                     try {
-                                        OwnerVoiceProfile.clearEnrollment(context)
+                                        if (sampleCount == 0) OwnerVoiceProfile.clearEnrollment(context)
                                         while (sampleCount < 3) {
                                             val current = sampleCount
                                             status = "Recording sample " + (current + 1) + " of 3. Say: " + enrollmentSentences[current]
