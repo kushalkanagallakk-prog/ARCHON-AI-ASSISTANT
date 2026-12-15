@@ -36,6 +36,13 @@ jobs:
           test -s "$DEST/decoder-epoch-12-avg-2-chunk-16-left-64.onnx"
           test -s "$DEST/joiner-epoch-12-avg-2-chunk-16-left-64.onnx"
           du -sh "$DEST"
+      - name: Download offline speaker verification model
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets
+          curl -fL --retry 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx" -o app/src/main/assets/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
+          test -s app/src/main/assets/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
+          ls -lh app/src/main/assets/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
