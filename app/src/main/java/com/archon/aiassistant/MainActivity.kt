@@ -31,7 +31,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,7 +64,6 @@ private fun ArchonApp() {
     var recording by remember { mutableStateOf(false) }
     val runtimePrefs = remember { context.getSharedPreferences("archon_runtime", 0) }
     var status by remember { mutableStateOf(runtimePrefs.getString("assistant_status", "Your assistant, your rules.") ?: "Your assistant, your rules.") }
-    var accessKey by remember { mutableStateOf(SecureKeyStore(context).readPicovoiceKey().orEmpty()) }
     var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
     var page by remember { mutableStateOf(false) }
 
@@ -237,37 +235,11 @@ private fun ArchonApp() {
                             Text("Wake phrase: ${phrase.ifBlank { "Not set" }}", modifier = Modifier.padding(top = 8.dp))
                             Text("Voice samples: $sampleCount / 3", color = Color(0xFF9AA8C1))
                             Text(
-                                "Custom wake-word detection needs a Picovoice AccessKey. Create a free developer account at console.picovoice.ai.",
+                                "Offline wake-word detection is built into ARCHON. No AccessKey or developer account is required.",
                                 color = Color(0xFF9AA8C1),
                                 fontSize = 12.sp,
-                                modifier = Modifier.padding(top = 10.dp, bottom = 8.dp)
+                                modifier = Modifier.padding(top = 10.dp)
                             )
-                            OutlinedTextField(
-                                value = accessKey,
-                                onValueChange = { accessKey = it },
-                                label = { Text("Picovoice AccessKey") },
-                                placeholder = { Text("Paste your AccessKey") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Button(
-                                onClick = {
-                                    try {
-                                        if (accessKey.isBlank()) {
-                                            SecureKeyStore(context).clearPicovoiceKey()
-                                            status = "AccessKey removed"
-                                        } else {
-                                            SecureKeyStore(context).savePicovoiceKey(accessKey.trim())
-                                            status = "AccessKey saved securely. Start ARCHON."
-                                        }
-                                    } catch (_: Exception) {
-                                        status = "Could not securely save the AccessKey"
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-                            ) { Text("SAVE ACCESSKEY") }
-                            Text("The key is encrypted on this device. Wake phrase model creation needs internet once; detection then runs on-device.", color = Color(0xFF9AA8C1), fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
                         }
                     }
                 }
