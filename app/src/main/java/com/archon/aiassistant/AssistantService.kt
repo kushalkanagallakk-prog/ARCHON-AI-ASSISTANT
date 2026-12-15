@@ -80,7 +80,8 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
 
         if (running.compareAndSet(false, true)) {
             updateStatus("Loading offline wake-word model…")
-            // Load native ONNX assets away from the UI thread so opening ARCHON stays responsive.
+            // Load the native ONNX model off the UI thread to avoid freezing
+            // or triggering an Activity startup timeout on slower phones.
             audioExecutor.execute {
                 try {
                     val modelDir = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
@@ -95,7 +96,7 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
                         numThreads = 2,
                         provider = "cpu"
                     )
-                    spotter = KeywordSpotter(
+                    val loadedSpotter = KeywordSpotter(
                         assetManager = assets,
                         config = KeywordSpotterConfig(
                             featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
@@ -104,7 +105,14 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
                             keywordsThreshold = 0.35f
                         )
                     )
-                    handler.post { startWakeEngine() }
+                    handler.post {
+                        if (running.get()) {
+                            spotter = loadedSpotter
+                            startWakeEngine()
+                        } else {
+                            try { loadedSpotter.release() } catch (_: Exception) {}
+                        }
+                    }
                 } catch (error: Throwable) {
                     Log.e("ARCHON", "Wake-word engine initialization failed", error)
                     handler.post {
