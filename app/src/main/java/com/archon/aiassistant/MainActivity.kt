@@ -36,6 +36,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import java.io.File
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private val Ink = Color(0xFF080B16)
 private val Panel = Color(0xFF121A2B)
@@ -62,6 +64,9 @@ private fun ArchonApp() {
     var sampleCount by remember { mutableIntStateOf(prefs.getInt("samples", 0)) }
     var configured by remember { mutableStateOf(prefs.getBoolean("configured", false)) }
     var recording by remember { mutableStateOf(false) }
+    var enrolling by remember { mutableStateOf(false) }
+    val enrollmentSentences = listOf("Where are you?", "Please open YouTube.", "Hello, this is my voice.")
+    val scope = rememberCoroutineScope()
     val runtimePrefs = remember { context.getSharedPreferences("archon_runtime", 0) }
     var status by remember { mutableStateOf(runtimePrefs.getString("assistant_status", "Your assistant, your rules.") ?: "Your assistant, your rules.") }
     var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
@@ -138,7 +143,7 @@ private fun ArchonApp() {
                     Spacer(Modifier.height(18.dp))
                     Text("VOICE ENROLLMENT", color = Cyan, fontSize = 11.sp, letterSpacing = 2.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(8.dp))
-                    Text("Say your chosen phrase three times in a quiet place.", color = Color(0xFF9AA8C1), fontSize = 13.sp)
+                    Text("Speak three short sentences. One tap records all samples in sequence.", color = Color(0xFF9AA8C1), fontSize = 13.sp, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         repeat(3) { index ->
@@ -156,41 +161,67 @@ private fun ArchonApp() {
                         }
                     }
                     Spacer(Modifier.height(20.dp))
+                    Text("Read each sentence aloud. ARCHON records all three automatically.", color = Color(0xFF9AA8C1), fontSize = 12.sp, textAlign = TextAlign.Center)
+                    Spacer(Modifier.height(8.dp))
+                    Surface(color = Panel, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(if (enrolling) "SAY THIS NOW" else "NEXT SENTENCE", color = Cyan, fontSize = 10.sp, letterSpacing = 1.5.sp)
+                            Text(if (sampleCount < 3) enrollmentSentences[sampleCount] else "Voice samples complete", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp))
+                            if (enrolling) Text("Recording for 5 seconds…", color = Color(0xFF9AA8C1), fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
                     Button(
                         onClick = {
                             if (phrase.isBlank()) { status = "Enter your wake phrase first"; return@Button }
-                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                                permission.launch(Manifest.permission.RECORD_AUDIO); return@Button
-                            }
-                            try {
-                                if (!recording) {
-                                    val file = File(context.filesDir, "voice_sample_${sampleCount + 1}.m4a")
-                                    val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
-                                    r.setAudioSource(MediaRecorder.AudioSource.MIC)
-                                    r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                                    r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                                    r.setOutputFile(file.absolutePath)
-                                    r.prepare(); r.start(); recorder = r; recording = true
-                                    status = "Say: $phrase"
-                                } else {
-                                    recorder?.stop(); recorder?.release(); recorder = null; recording = false
-                                    sampleCount = (sampleCount + 1).coerceAtMost(3)
-                                    prefs.edit().putInt("samples", sampleCount).putString("wake_phrase", phrase.trim()).apply()
-                                    status = if (sampleCount == 3) "Three samples saved. Voice wake detection still needs device testing." else "Sample saved. Record the phrase again."
+                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { permission.launch(Manifest.permission.RECORD_AUDIO); return@Button }
+                            if (!enrolling && sampleCount < 3) {
+                                enrolling = true
+                                scope.launch {
+                                    try {
+                                        while (sampleCount < 3) {
+                                            val current = sampleCount
+                                            val file = File(context.filesDir, "voice_sample_" + (current + 1) + ".m4a")
+                                            val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
+                                            recorder = r
+                                            r.setAudioSource(MediaRecorder.AudioSource.MIC)
+                                            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                                            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                                            r.setOutputFile(file.absolutePath)
+                                            r.prepare()
+                                            r.start()
+                                            recording = true
+                                            status = "Recording sample " + (current + 1) + " of 3. Say: " + enrollmentSentences[current]
+                                            delay(5000)
+                                            try { r.stop() } finally { r.release() }
+                                            recorder = null
+                                            recording = false
+                                            sampleCount = current + 1
+                                            prefs.edit().putInt("samples", sampleCount).putString("wake_phrase", phrase.trim()).apply()
+                                            status = if (sampleCount < 3) "Sample saved. Next sentence coming…" else "All 3 voice samples saved."
+                                            if (sampleCount < 3) delay(700)
+                                        }
+                                    } catch (e: Exception) {
+                                        try { recorder?.release() } catch (_: Exception) {}
+                                        recorder = null
+                                        recording = false
+                                        status = "Recording interrupted. Tap to continue from sample " + (sampleCount + 1) + "."
+                                    } finally { enrolling = false }
                                 }
-                            } catch (e: Exception) { recording = false; recorder?.release(); recorder = null; status = "Recording failed. Please try again." }
+                            }
                         },
+                        enabled = !enrolling && sampleCount < 3,
                         modifier = Modifier.fillMaxWidth().height(54.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = if (recording) Color(0xFFB64B63) else Cyan, contentColor = Ink),
+                        colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Ink),
                         shape = RoundedCornerShape(18.dp)
                     ) {
                         Icon(Icons.Default.Mic, null); Spacer(Modifier.width(8.dp))
-                        Text(if (recording) "STOP & SAVE SAMPLE" else "RECORD SAMPLE ${sampleCount + 1}", fontWeight = FontWeight.Bold)
+                        Text(if (enrolling) "RECORDING…" else if (sampleCount == 3) "SAMPLES COMPLETE" else "START VOICE ENROLLMENT", fontWeight = FontWeight.Bold)
                     }
                     Spacer(Modifier.height(12.dp))
                     Text(status, color = Color(0xFF9AA8C1), fontSize = 12.sp, textAlign = TextAlign.Center)
                     Spacer(Modifier.weight(1f))
-                    Text("Three samples are saved as enrollment recordings. They do not yet verify the speaker; the custom wake phrase uses its own model.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
+                    Text("These are saved voice recordings for enrollment. They do not yet provide biometric owner verification.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
                 } else {
                     Spacer(Modifier.height(55.dp))
                     Orb(Modifier.size(190.dp))
