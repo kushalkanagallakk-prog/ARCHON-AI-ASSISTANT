@@ -79,33 +79,38 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
         }
 
         if (running.compareAndSet(false, true)) {
-            try {
-                updateStatus("Loading offline wake-word model…")
-                val modelDir = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
-                val model = OnlineModelConfig(
-                    transducer = OnlineTransducerModelConfig(
-                        encoder = "$modelDir/encoder-epoch-12-avg-2-chunk-16-left-64.onnx",
-                        decoder = "$modelDir/decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
-                        joiner = "$modelDir/joiner-epoch-12-avg-2-chunk-16-left-64.onnx"
-                    ),
-                    tokens = "$modelDir/tokens.txt",
-                    modelType = "zipformer2",
-                    numThreads = 2,
-                    provider = "cpu"
-                )
-                spotter = KeywordSpotter(
-                    assetManager = assets,
-                    config = KeywordSpotterConfig(
-                        featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
-                        modelConfig = model,
-                        keywordsScore = 1.5f,
-                        keywordsThreshold = 0.35f
+            updateStatus("Loading offline wake-word model…")
+            // Load native ONNX assets away from the UI thread so opening ARCHON stays responsive.
+            audioExecutor.execute {
+                try {
+                    val modelDir = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+                    val model = OnlineModelConfig(
+                        transducer = OnlineTransducerModelConfig(
+                            encoder = "$modelDir/encoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+                            decoder = "$modelDir/decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+                            joiner = "$modelDir/joiner-epoch-12-avg-2-chunk-16-left-64.onnx"
+                        ),
+                        tokens = "$modelDir/tokens.txt",
+                        modelType = "zipformer2",
+                        numThreads = 2,
+                        provider = "cpu"
                     )
-                )
-                startWakeEngine()
-            } catch (error: Throwable) {
-                Log.e("ARCHON", "Wake-word engine initialization failed", error)
-                stopWithStatus("Wake engine error: ${error.javaClass.simpleName}: ${error.message ?: "native/model initialization failed"}")
+                    spotter = KeywordSpotter(
+                        assetManager = assets,
+                        config = KeywordSpotterConfig(
+                            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                            modelConfig = model,
+                            keywordsScore = 1.5f,
+                            keywordsThreshold = 0.35f
+                        )
+                    )
+                    handler.post { startWakeEngine() }
+                } catch (error: Throwable) {
+                    Log.e("ARCHON", "Wake-word engine initialization failed", error)
+                    handler.post {
+                        stopWithStatus("Wake engine error: ${error.javaClass.simpleName}: ${error.message ?: "model initialization failed"}")
+                    }
+                }
             }
         }
         return START_NOT_STICKY
