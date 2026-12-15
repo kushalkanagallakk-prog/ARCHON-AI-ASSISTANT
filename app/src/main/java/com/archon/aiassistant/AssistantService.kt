@@ -184,14 +184,14 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
             finishCommandWithMessage("Owner voice profile is missing. Please enroll your voice again.")
             return
         }
-        speak("Please say: I am the owner") { verifyOwnerVoice() }
+        speak("Please say: I am the owner and I authorize ARCHON to listen to my commands") { verifyOwnerVoice() }
     }
 
     private fun verifyOwnerVoice() {
         updateStatus("Verifying owner voice…")
         audioExecutor.execute {
             val verified = try {
-                val pcm = OwnerVoiceProfile.capturePcm(this, 3500)
+                val pcm = OwnerVoiceProfile.capturePcm(this, 4500)
                 OwnerVoiceProfile.verify(this, pcm)
             } catch (error: Throwable) {
                 Log.e("ARCHON", "Owner voice verification failed", error)
