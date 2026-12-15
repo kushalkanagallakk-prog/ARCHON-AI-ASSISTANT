@@ -1,12 +1,15 @@
 package com.archon.aiassistant
 
+import ai.picovoice.porcupine.Porcupine
+import ai.picovoice.porcupine.PorcupineManager
+import ai.picovoice.porcupine.PorcupineManagerCallback
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -15,25 +18,34 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Foreground speech loop. Android's installed speech recognition provider converts
- * speech to text; ARCHON matches the saved wake phrase and dispatches basic commands.
- * Audio is not saved by this service. Recognition may use the device/network provider.
+ * ARCHON listening state machine:
+ * Porcupine continuously detects the custom wake phrase on-device.
+ * Only after a wake event do we briefly use Android speech-to-text for one command.
+ * The recognizer is never looped to detect the wake phrase.
  */
 class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitListener {
     private val handler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
-    private var recognizer: SpeechRecognizer? = null
+    private val modelExecutor = Executors.newSingleThreadExecutor()
+
+    private var wakeManager: PorcupineManager? = null
+    private var commandRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var listening = false
-    private var awaitingCommand = false
+    private var commandActive = false
     private var wakePhrase = "hey archon"
+    private var accessKey = ""
+    private var modelFile: File? = null
+    private var pendingSpeech: Pair<String, (() -> Unit)?>? = null
+    private var speechContinuation: (() -> Unit)? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -43,62 +55,116 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
             )
         }
         wakePhrase = getSharedPreferences("archon_profile", MODE_PRIVATE)
-            .getString("wake_phrase", "hey archon")?.trim()?.lowercase(Locale.ROOT)
+            .getString("wake_phrase", "hey archon")?.trim()
             ?.takeIf { it.isNotBlank() } ?: "hey archon"
         tts = TextToSpeech(this, this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notification = buildNotification("Starting voice recognition…")
+        val notification = buildNotification("Starting wake-word engine…")
         if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION_ID, notification,
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            updateNotification("No speech recognition service is available")
-            stopSelf()
-            return START_NOT_STICKY
-        }
         if (running.compareAndSet(false, true)) {
-            try {
-                recognizer = SpeechRecognizer.createSpeechRecognizer(this).also {
-                    it.setRecognitionListener(this)
-                }
-                updateNotification("Listening for “$wakePhrase”")
-                startListening()
-            } catch (_: Exception) {
-                updateNotification("Could not start speech recognition")
+            accessKey = SecureKeyStore(this).readPicovoiceKey().orEmpty()
+            if (accessKey.isBlank()) {
+                updateStatus("Add your Picovoice AccessKey in ARCHON Settings")
                 stopSelf()
+                return START_NOT_STICKY
+            }
+            prepareWakeModel()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun prepareWakeModel() {
+        val file = File(filesDir, "archon-wake-word.ppn")
+        modelFile = file
+        val profile = getSharedPreferences("archon_profile", MODE_PRIVATE)
+        val savedModelPhrase = profile.getString("wake_model_phrase", null)
+        if (file.exists() && file.length() > 0L && savedModelPhrase == wakePhrase) {
+            startWakeEngine()
+            return
+        }
+
+        updateStatus("Creating your custom wake phrase model…")
+        modelExecutor.execute {
+            try {
+                file.delete()
+                Porcupine.trainWakeWordFromPhrase(accessKey, file.absolutePath, "en", wakePhrase)
+                if (!file.exists() || file.length() == 0L) {
+                    throw IllegalStateException("Wake-word model file was not created")
+                }
+                profile.edit().putString("wake_model_phrase", wakePhrase).apply()
+                handler.post { if (running.get()) startWakeEngine() }
+            } catch (_: Exception) {
+                file.delete()
+                handler.post {
+                    updateStatus("Wake phrase setup failed. Check your AccessKey and internet.")
+                    stopSelf()
+                }
             }
         }
-        return START_STICKY
     }
 
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            ttsReady = true
-            tts?.language = Locale.getDefault()
-            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(id: String?) {}
-                override fun onDone(id: String?) {
-                    handler.post { scheduleListening(350) }
+    private fun startWakeEngine() {
+        if (!running.get() || commandActive || wakeManager != null) return
+        val keywordFile = modelFile ?: return
+        try {
+            val manager = PorcupineManager.Builder()
+                .setAccessKey(accessKey)
+                .setKeywordPath(keywordFile.absolutePath)
+                .setSensitivity(0.65f)
+                .setErrorCallback { error ->
+                    handler.post {
+                        if (running.get()) {
+                            updateStatus("Wake engine error: ${error.message ?: "audio failure"}")
+                            stopSelf()
+                        }
+                    }
                 }
-                @Deprecated("Deprecated in Java")
-                override fun onError(id: String?) {
-                    handler.post { scheduleListening(350) }
-                }
-            })
+                .build(this, PorcupineManagerCallback {
+                    handler.post { onWakePhraseDetected() }
+                })
+            wakeManager = manager
+            manager.start()
+            updateStatus("Listening for “$wakePhrase”")
+        } catch (_: Exception) {
+            releaseWakeEngine()
+            updateStatus("Could not start wake-word engine. Check microphone access.")
+            stopSelf()
         }
     }
 
-    private fun startListening() {
-        if (!running.get() || listening || tts?.isSpeaking == true) return
-        val speech = recognizer ?: return
+    private fun onWakePhraseDetected() {
+        if (!running.get() || commandActive) return
+        commandActive = true
+        releaseWakeEngine()
+        updateStatus("Wake phrase detected")
+        speak("Yes, I'm listening") {
+            startCommandRecognition()
+        }
+    }
+
+    private fun startCommandRecognition() {
+        if (!running.get()) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            finishCommandWithMessage("Speech recognition is unavailable on this phone.")
+            return
+        }
         try {
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            commandRecognizer?.destroy()
+            commandRecognizer = SpeechRecognizer.createSpeechRecognizer(this).also {
+                it.setRecognitionListener(this)
+            }
+            val speechIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
@@ -106,81 +172,41 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             }
-            listening = true
-            speech.startListening(intent)
+            updateStatus("Listening for your command")
+            commandRecognizer?.startListening(speechIntent)
         } catch (_: Exception) {
-            listening = false
-            scheduleListening(1200)
+            finishCommandWithMessage("I couldn't start command recognition.")
         }
     }
 
-    private fun scheduleListening(delayMs: Long = 650) {
+    private fun finishCommandWithMessage(message: String) {
+        destroyCommandRecognizer()
+        speak(message) { resumeWakeListening() }
+    }
+
+    private fun resumeWakeListening() {
         if (!running.get()) return
-        handler.removeCallbacksAndMessages(null)
-        handler.postDelayed({ startListening() }, delayMs)
+        commandActive = false
+        startWakeEngine()
     }
 
-    override fun onReadyForSpeech(params: android.os.Bundle?) {
-        updateNotification(if (awaitingCommand) "Listening for your command" else "Waiting for “$wakePhrase”")
-    }
-    override fun onBeginningOfSpeech() {}
-    override fun onRmsChanged(rmsdB: Float) {}
-    override fun onBufferReceived(buffer: ByteArray?) {}
-    override fun onEndOfSpeech() { listening = false }
-    override fun onError(error: Int) {
-        listening = false
-        if (running.get()) scheduleListening(if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1400 else 700)
-    }
-
-    override fun onResults(results: android.os.Bundle?) {
-        listening = false
-        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-        val transcript = matches?.firstOrNull().orEmpty()
-        if (transcript.isBlank()) {
-            scheduleListening()
-            return
-        }
-        processTranscript(transcript)
-    }
-
-    private fun processTranscript(raw: String) {
-        val spoken = normalize(raw)
-        val wake = normalize(wakePhrase)
-        if (!awaitingCommand) {
-            val wakeIndex = spoken.indexOf(wake)
-            if (wakeIndex >= 0) {
-                val remainder = spoken.substring(wakeIndex + wake.length).trim()
-                awaitingCommand = true
-                if (remainder.isNotBlank()) {
-                    speak("Yes, I'm listening. $remainder")
-                    handler.postDelayed({ if (running.get() && awaitingCommand) executeCommand(remainder) }, 1700)
-                } else {
-                    speak("Yes, I'm listening")
-                }
-            } else {
-                scheduleListening()
-            }
-            return
-        }
-        executeCommand(spoken)
-    }
-
-    private fun executeCommand(command: String) {
-        awaitingCommand = false
+    private fun executeCommand(rawCommand: String) {
+        val command = normalize(rawCommand)
         when {
+            command.contains("stop listening") || command.contains("turn off assistant") -> {
+                speak("Stopping ARCHON") { stopSelf() }
+            }
             command.contains("time") -> {
                 val time = DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault()).format(Date())
-                speak("The time is $time")
+                speak("The time is $time") { resumeWakeListening() }
             }
             command.startsWith("open ") || command.startsWith("launch ") -> {
                 val appName = command.removePrefix("open ").removePrefix("launch ").trim()
                 openApp(appName)
             }
-            command.contains("stop listening") || command.contains("turn off assistant") -> {
-                speak("Stopping ARCHON")
-                handler.postDelayed({ stopSelf() }, 1800)
+            else -> speak("I heard $command, but that command is not available yet") {
+                resumeWakeListening()
             }
-            else -> speak("I heard $command, but that command is not available yet")
         }
     }
 
@@ -197,19 +223,21 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
             key.contains("phone") || key.contains("dialer") -> listOf("com.google.android.dialer", "com.android.dialer")
             else -> emptyList()
         }
-        val launch = packages.firstNotNullOfOrNull { packageName ->
-            try { packageManager.getLaunchIntentForPackage(packageName) } catch (_: Exception) { null }
+        val launchIntent = packages.firstNotNullOfOrNull { targetPackage ->
+            try { packageManager.getLaunchIntentForPackage(targetPackage) } catch (_: Exception) { null }
         }
-        if (launch == null) {
-            speak("I couldn't find $name on this phone")
+        if (launchIntent == null) {
+            speak("I couldn't find $name on this phone") { resumeWakeListening() }
             return
         }
         try {
-            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(launch)
-            speak("Opening $name")
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(launchIntent)
+            speak("Opening $name") { resumeWakeListening() }
         } catch (_: Exception) {
-            speak("I couldn't open $name")
+            speak("Android did not allow me to open $name from the background") {
+                resumeWakeListening()
+            }
         }
     }
 
@@ -217,46 +245,151 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
         .replace(Regex("[^\\p{L}\\p{N} ]"), " ")
         .replace(Regex("\\s+"), " ").trim()
 
-    private fun speak(message: String) {
-        updateNotification(message)
+    private fun speak(message: String, afterSpeech: (() -> Unit)? = null) {
+        updateStatus(message)
         if (!ttsReady || tts == null) {
-            scheduleListening(1800)
+            pendingSpeech = message to afterSpeech
             return
         }
-        tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "archon-${System.currentTimeMillis()}")
+        speakNow(message, afterSpeech)
     }
 
-    override fun onPartialResults(partialResults: android.os.Bundle?) {}
-    override fun onEvent(eventType: Int, params: android.os.Bundle?) {}
+    private fun speakNow(message: String, afterSpeech: (() -> Unit)?) {
+        speechContinuation = afterSpeech
+        val result = tts?.speak(
+            message,
+            TextToSpeech.QUEUE_FLUSH,
+            null,
+            "archon-${System.currentTimeMillis()}"
+        ) ?: TextToSpeech.ERROR
+        if (result == TextToSpeech.ERROR) {
+            val continuation = speechContinuation
+            speechContinuation = null
+            handler.postDelayed({ continuation?.invoke() }, 900)
+        }
+    }
+
+    override fun onInit(status: Int) {
+        if (status != TextToSpeech.SUCCESS) return
+        ttsReady = true
+        tts?.language = Locale.getDefault()
+        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(id: String?) {}
+            override fun onDone(id: String?) {
+                handler.post {
+                    val continuation = speechContinuation
+                    speechContinuation = null
+                    continuation?.invoke()
+                }
+            }
+            @Deprecated("Deprecated in Java")
+            override fun onError(id: String?) {
+                handler.post {
+                    val continuation = speechContinuation
+                    speechContinuation = null
+                    continuation?.invoke()
+                }
+            }
+        })
+        val queued = pendingSpeech
+        pendingSpeech = null
+        if (queued != null) speakNow(queued.first, queued.second)
+    }
+
+    override fun onReadyForSpeech(params: Bundle?) {
+        updateStatus("Listening for your command")
+    }
+    override fun onBeginningOfSpeech() {}
+    override fun onRmsChanged(rmsdB: Float) {}
+    override fun onBufferReceived(buffer: ByteArray?) {}
+    override fun onEndOfSpeech() {}
+    override fun onPartialResults(partialResults: Bundle?) {}
+    override fun onEvent(eventType: Int, params: Bundle?) {}
+
+    override fun onResults(results: Bundle?) {
+        val transcript = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            ?.firstOrNull().orEmpty()
+        destroyCommandRecognizer()
+        if (transcript.isBlank()) {
+            finishCommandWithMessage("I didn't catch that. Say your wake phrase again.")
+        } else {
+            executeCommand(transcript)
+        }
+    }
+
+    override fun onError(error: Int) {
+        destroyCommandRecognizer()
+        if (running.get() && commandActive) {
+            finishCommandWithMessage("I couldn't understand that command. Please try again.")
+        }
+    }
+
+    private fun destroyCommandRecognizer() {
+        try {
+            commandRecognizer?.cancel()
+            commandRecognizer?.destroy()
+        } catch (_: Exception) {}
+        commandRecognizer = null
+    }
+
+    private fun releaseWakeEngine() {
+        val manager = wakeManager ?: return
+        wakeManager = null
+        try { manager.stop() } catch (_: Exception) {}
+        try { manager.delete() } catch (_: Exception) {}
+    }
 
     private fun buildNotification(message: String): Notification =
-        if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("ARCHON is active").setContentText(message).setOngoing(true).build()
-        else {
+        if (Build.VERSION.SDK_INT >= 26) {
+            Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("ARCHON is active")
+                .setContentText(message)
+                .setOngoing(true)
+                .build()
+        } else {
             @Suppress("DEPRECATION")
-            Notification.Builder(this).setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("ARCHON is active").setContentText(message).setOngoing(true).build()
+            Notification.Builder(this)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("ARCHON is active")
+                .setContentText(message)
+                .setOngoing(true)
+                .build()
         }
 
-    private fun updateNotification(message: String) {
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(message))
+    private fun updateStatus(message: String) {
+        getSharedPreferences("archon_runtime", MODE_PRIVATE).edit()
+            .putString("assistant_status", message).apply()
+        try {
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification(message))
+        } catch (_: Exception) {}
+        sendBroadcast(
+            Intent(ACTION_STATUS)
+                .setPackage(packageName)
+                .putExtra(EXTRA_STATUS, message)
+        )
     }
 
     override fun onDestroy() {
         running.set(false)
-        handler.removeCallbacksAndMessages(null)
-        try { recognizer?.cancel(); recognizer?.destroy() } catch (_: Exception) {}
-        recognizer = null
+        modelExecutor.shutdownNow()
+        releaseWakeEngine()
+        destroyCommandRecognizer()
+        pendingSpeech = null
+        speechContinuation = null
         tts?.stop()
         tts?.shutdown()
         tts = null
+        updateStatus("Assistant stopped")
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        const val ACTION_STATUS = "com.archon.aiassistant.ACTION_STATUS"
+        const val EXTRA_STATUS = "assistant_status"
         private const val CHANNEL = "archon_assistant"
         private const val NOTIFICATION_ID = 42
     }
