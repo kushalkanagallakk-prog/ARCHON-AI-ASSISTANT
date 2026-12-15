@@ -77,11 +77,12 @@ object OwnerVoiceProfile {
     }
 
     fun createEmbedding(context: Context, samples: FloatArray): FloatArray {
-        require(samples.size >= SAMPLE_RATE * 2) { "Please provide at least 2 seconds of clear speech" }
+        val speech = trimSilence(samples)
+        require(speech.size >= SAMPLE_RATE * 2) { "Please speak for at least 2 seconds clearly" }
         val model = getExtractor(context)
         val stream = model.createStream()
         try {
-            stream.acceptWaveform(samples = samples, sampleRate = SAMPLE_RATE)
+            stream.acceptWaveform(samples = speech, sampleRate = SAMPLE_RATE)
             stream.inputFinished()
             check(model.isReady(stream)) { "Could not analyze this voice sample. Please speak clearly." }
             return model.compute(stream)
@@ -142,6 +143,28 @@ object OwnerVoiceProfile {
         }.toFloat()
         android.util.Log.i("ARCHON", "Owner voice cosine similarity: $similarity")
         return similarity >= THRESHOLD
+    }
+
+
+    private fun trimSilence(samples: FloatArray): FloatArray {
+        val frameSize = SAMPLE_RATE / 100
+        var first = -1
+        var last = -1
+        var offset = 0
+        while (offset < samples.size) {
+            val end = minOf(samples.size, offset + frameSize)
+            var energy = 0.0
+            for (i in offset until end) energy += samples[i].toDouble() * samples[i].toDouble()
+            val rms = sqrt(energy / (end - offset)).toFloat()
+            if (rms >= 0.008f) {
+                if (first < 0) first = offset
+                last = end
+            }
+            offset = end
+        }
+        if (first < 0 || last <= first) return samples
+        val padding = SAMPLE_RATE / 5
+        return samples.copyOfRange(maxOf(0, first - padding), minOf(samples.size, last + padding))
     }
 
     private fun normalize(values: FloatArray): FloatArray {
