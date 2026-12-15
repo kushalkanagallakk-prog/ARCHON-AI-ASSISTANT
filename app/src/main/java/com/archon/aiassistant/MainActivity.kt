@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Build
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -86,15 +87,32 @@ private fun ArchonApp() {
         }
     }
 
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted && configured) {
+            try {
+                startArchonMicrophone(context)
+                status = "Starting ARCHON background assistant…"
+            } catch (_: Exception) {
+                status = "Could not start microphone service"
+            }
+        } else if (!granted) {
+            status = "Allow notifications so ARCHON can show its required background status."
+        }
+    }
+
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
             status = "Microphone permission granted"
             if (configured) {
-                try {
-                    startArchonMicrophone(context)
-                    status = "Starting microphone…"
-                } catch (_: Exception) {
-                    status = "Could not start microphone service"
+                if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    try {
+                        startArchonMicrophone(context)
+                        status = "Starting ARCHON background assistant…"
+                    } catch (_: Exception) {
+                        status = "Could not start microphone service"
+                    }
                 }
             }
         } else {
@@ -234,10 +252,12 @@ private fun ArchonApp() {
                     Button(onClick = {
                         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                             permission.launch(Manifest.permission.RECORD_AUDIO)
+                        } else if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                         } else {
                             try {
                                 startArchonMicrophone(context)
-                                status = "Starting microphone…"
+                                status = "Starting ARCHON background assistant…"
                             } catch (_: Exception) {
                                 status = "Could not start microphone service"
                             }
