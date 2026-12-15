@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -65,14 +66,21 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notification = buildNotification("Loading offline wake-word model…")
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION_ID, notification,
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else startForeground(NOTIFICATION_ID, notification)
+        try {
+            val notification = buildNotification("Starting ARCHON microphone service…")
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIFICATION_ID, notification,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else startForeground(NOTIFICATION_ID, notification)
+        } catch (error: Throwable) {
+            Log.e("ARCHON", "Foreground service start failed", error)
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         if (running.compareAndSet(false, true)) {
             try {
+                updateStatus("Loading offline wake-word model…")
                 val modelDir = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
                 val model = OnlineModelConfig(
                     transducer = OnlineTransducerModelConfig(
@@ -95,8 +103,9 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
                     )
                 )
                 startWakeEngine()
-            } catch (error: Exception) {
-                stopWithStatus("Offline wake engine failed to load: ${error.message ?: "model error"}")
+            } catch (error: Throwable) {
+                Log.e("ARCHON", "Wake-word engine initialization failed", error)
+                stopWithStatus("Wake engine error: ${error.javaClass.simpleName}: ${error.message ?: "native/model initialization failed"}")
             }
         }
         return START_NOT_STICKY
@@ -127,9 +136,10 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
             wakeLoopActive = true
             updateStatus("Listening offline for “$wakePhrase”")
             audioExecutor.execute { processWakeAudio(record, stream) }
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
+            Log.e("ARCHON", "Microphone initialization failed", error)
             wakeLoopActive = false
-            stopWithStatus("Microphone could not start: ${error.message ?: "audio error"}")
+            stopWithStatus("Microphone error: ${error.javaClass.simpleName}: ${error.message ?: "audio initialization failed"}")
         }
     }
 
