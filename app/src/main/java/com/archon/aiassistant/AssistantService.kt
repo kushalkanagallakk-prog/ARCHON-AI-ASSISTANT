@@ -180,7 +180,32 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
         wakeLoopActive = false
         try { activeRecord?.stop() } catch (_: Exception) {}
         updateStatus("Wake phrase detected")
-        speak("Yes, I'm listening") { startCommandRecognition() }
+        if (!OwnerVoiceProfile.isReady(this)) {
+            finishCommandWithMessage("Owner voice profile is missing. Please enroll your voice again.")
+            return
+        }
+        speak("Please say: I am the owner") { verifyOwnerVoice() }
+    }
+
+    private fun verifyOwnerVoice() {
+        updateStatus("Verifying owner voice…")
+        audioExecutor.execute {
+            val verified = try {
+                val pcm = OwnerVoiceProfile.capturePcm(this, 3500)
+                OwnerVoiceProfile.verify(this, pcm)
+            } catch (error: Throwable) {
+                Log.e("ARCHON", "Owner voice verification failed", error)
+                false
+            }
+            handler.post {
+                if (!running.get()) return@post
+                if (verified) {
+                    speak("Owner verified. I'm listening.") { startCommandRecognition() }
+                } else {
+                    finishCommandWithMessage("Voice not recognized. Access denied.")
+                }
+            }
+        }
     }
 
     private fun startCommandRecognition() {
