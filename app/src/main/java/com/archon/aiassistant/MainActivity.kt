@@ -192,7 +192,7 @@ private fun ArchonApp() {
                     Spacer(Modifier.height(12.dp))
                     Text(status, color = Color(0xFF9AA8C1), fontSize = 12.sp, textAlign = TextAlign.Center)
                     Spacer(Modifier.weight(1f))
-                    Text("3 recordings create your voice profile. They do not by themselves train a secure custom wake-word model.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
+                    Text("Three samples are saved as enrollment recordings. They do not yet verify the speaker; the custom wake phrase uses its own model.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
                 } else {
                     Spacer(Modifier.height(55.dp))
                     Orb(Modifier.size(190.dp))
