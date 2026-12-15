@@ -29,5 +29,6 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("ai.picovoice:porcupine-android:4.0.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
