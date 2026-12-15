@@ -59,8 +59,9 @@ private fun ArchonApp() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("archon_profile", 0) }
     var phrase by remember { mutableStateOf(prefs.getString("wake_phrase", "") ?: "") }
-    var sampleCount by remember { mutableIntStateOf(prefs.getInt("samples", 0)) }
-    var configured by remember { mutableStateOf(prefs.getBoolean("configured", false)) }
+    val hasOwnerProfile = remember { OwnerVoiceProfile.isReady(context) }
+    var sampleCount by remember { mutableIntStateOf(if (hasOwnerProfile) prefs.getInt("samples", 0) else 0) }
+    var configured by remember { mutableStateOf(prefs.getBoolean("configured", false) && hasOwnerProfile) }
     var enrolling by remember { mutableStateOf(false) }
     val enrollmentSentences = listOf("Where are you right now? Please tell me your location.", "Please open YouTube and play my favorite video.", "Hello, this is my voice and I am using ARCHON.")
     val scope = rememberCoroutineScope()
@@ -247,7 +248,9 @@ private fun ArchonApp() {
                     Spacer(Modifier.height(12.dp))
                     OutlinedButton(onClick = {
                         configured = false
-                        prefs.edit().putBoolean("configured", false).apply()
+                        sampleCount = 0
+                        OwnerVoiceProfile.clearEnrollment(context)
+                        prefs.edit().putBoolean("configured", false).putInt("samples", 0).apply()
                     }, modifier = Modifier.fillMaxWidth()) { Text("Edit voice setup") }
                     Spacer(Modifier.weight(1f))
                     Text("After the wake phrase, ARCHON checks your voice locally before accepting a command.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
@@ -268,6 +271,12 @@ private fun ArchonApp() {
                     }
                 }
             }
+        }
+    }
+    LaunchedEffect(Unit) {
+        if (!hasOwnerProfile) {
+            OwnerVoiceProfile.clearEnrollment(context)
+            prefs.edit().putBoolean("configured", false).putInt("samples", 0).apply()
         }
     }
     LaunchedEffect(sampleCount, phrase) {
