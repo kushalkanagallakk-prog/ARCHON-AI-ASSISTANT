@@ -47,6 +47,11 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun startArchonMicrophone(context: android.content.Context) {
+    val intent = Intent(context, AssistantService::class.java)
+    ContextCompat.startForegroundService(context, intent)
+}
+
 @Composable
 private fun ArchonApp() {
     val context = LocalContext.current
@@ -60,7 +65,19 @@ private fun ArchonApp() {
     var page by remember { mutableStateOf(false) }
 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        status = if (granted) "Microphone ready" else "Microphone permission is required"
+        if (granted) {
+            status = "Microphone permission granted"
+            if (configured) {
+                try {
+                    startArchonMicrophone(context)
+                    status = "Starting microphone…"
+                } catch (_: Exception) {
+                    status = "Could not start microphone service"
+                }
+            }
+        } else {
+            status = "Microphone permission is required"
+        }
     }
 
     MaterialTheme(colorScheme = darkColorScheme(
@@ -170,9 +187,16 @@ private fun ArchonApp() {
                     }
                     Spacer(Modifier.height(18.dp))
                     Button(onClick = {
-                        val intent = Intent(context, AssistantService::class.java)
-                        ContextCompat.startForegroundService(context, intent)
-                        status = "Assistant service started. Keep the notification visible."
+                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                            permission.launch(Manifest.permission.RECORD_AUDIO)
+                        } else {
+                            try {
+                                startArchonMicrophone(context)
+                                status = "Starting microphone…"
+                            } catch (_: Exception) {
+                                status = "Could not start microphone service"
+                            }
+                        }
                     }, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(18.dp)) {
                         Icon(Icons.Default.Mic, null); Spacer(Modifier.width(8.dp)); Text("START ASSISTANT")
                     }
@@ -182,7 +206,7 @@ private fun ArchonApp() {
                         prefs.edit().putBoolean("configured", false).apply()
                     }, modifier = Modifier.fillMaxWidth()) { Text("Edit voice setup") }
                     Spacer(Modifier.weight(1f))
-                    Text("Background microphone availability depends on Android version, permissions and device battery rules.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
+                    Text("Microphone stays active only while the foreground assistant service is running. Wake-word detection is not integrated yet.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
                 }
                 if (page) {
                     Surface(color = Panel, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
