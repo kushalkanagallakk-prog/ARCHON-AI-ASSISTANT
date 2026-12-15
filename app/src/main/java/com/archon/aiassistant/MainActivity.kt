@@ -5,8 +5,6 @@ import android.content.Intent
 import android.content.BroadcastReceiver
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.media.MediaRecorder
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -35,8 +33,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import java.io.File
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 private val Ink = Color(0xFF080B16)
@@ -63,13 +61,11 @@ private fun ArchonApp() {
     var phrase by remember { mutableStateOf(prefs.getString("wake_phrase", "") ?: "") }
     var sampleCount by remember { mutableIntStateOf(prefs.getInt("samples", 0)) }
     var configured by remember { mutableStateOf(prefs.getBoolean("configured", false)) }
-    var recording by remember { mutableStateOf(false) }
     var enrolling by remember { mutableStateOf(false) }
     val enrollmentSentences = listOf("Where are you?", "Please open YouTube.", "Hello, this is my voice.")
     val scope = rememberCoroutineScope()
     val runtimePrefs = remember { context.getSharedPreferences("archon_runtime", 0) }
     var status by remember { mutableStateOf(runtimePrefs.getString("assistant_status", "Your assistant, your rules.") ?: "Your assistant, your rules.") }
-    var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
     var page by remember { mutableStateOf(false) }
 
     DisposableEffect(context) {
@@ -167,7 +163,7 @@ private fun ArchonApp() {
                         Column(Modifier.padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(if (enrolling) "SAY THIS NOW" else "NEXT SENTENCE", color = Cyan, fontSize = 10.sp, letterSpacing = 1.5.sp)
                             Text(if (sampleCount < 3) enrollmentSentences[sampleCount] else "Voice samples complete", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp))
-                            if (enrolling) Text("Recording for 5 seconds…", color = Color(0xFF9AA8C1), fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
+                            if (enrolling) Text("Recording and analyzing your voice…", color = Color(0xFF9AA8C1), fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
                         }
                     }
                     Spacer(Modifier.height(16.dp))
@@ -179,33 +175,30 @@ private fun ArchonApp() {
                                 enrolling = true
                                 scope.launch {
                                     try {
+                                        OwnerVoiceProfile.clearEnrollment(context)
                                         while (sampleCount < 3) {
                                             val current = sampleCount
-                                            val file = File(context.filesDir, "voice_sample_" + (current + 1) + ".m4a")
-                                            val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
-                                            recorder = r
-                                            r.setAudioSource(MediaRecorder.AudioSource.MIC)
-                                            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                                            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                                            r.setOutputFile(file.absolutePath)
-                                            r.prepare()
-                                            r.start()
-                                            recording = true
                                             status = "Recording sample " + (current + 1) + " of 3. Say: " + enrollmentSentences[current]
-                                            delay(5000)
-                                            try { r.stop() } finally { r.release() }
-                                            recorder = null
-                                            recording = false
+                                            val pcm = withContext(Dispatchers.IO) {
+                                                OwnerVoiceProfile.capturePcm(context, 5000)
+                                            }
+                                            val embedding = withContext(Dispatchers.Default) {
+                                                OwnerVoiceProfile.createEmbedding(context, pcm)
+                                            }
+                                            OwnerVoiceProfile.saveEnrollmentEmbedding(context, current, embedding)
                                             sampleCount = current + 1
                                             prefs.edit().putInt("samples", sampleCount).putString("wake_phrase", phrase.trim()).apply()
-                                            status = if (sampleCount < 3) "Sample saved. Next sentence coming…" else "All 3 voice samples saved."
-                                            if (sampleCount < 3) delay(700)
+                                            status = if (sampleCount < 3) "Voice sample analyzed. Next sentence coming…" else "Building your owner voice profile…"
+                                            if (sampleCount < 3) kotlinx.coroutines.delay(700)
                                         }
+                                        withContext(Dispatchers.Default) {
+                                            OwnerVoiceProfile.finalizeEnrollment(context)
+                                        }
+                                        prefs.edit().putBoolean("configured", true).putString("wake_phrase", phrase.trim()).apply()
+                                        configured = true
+                                        status = "Owner voice profile created. ARCHON recognizes your enrolled voice."
                                     } catch (e: Exception) {
-                                        try { recorder?.release() } catch (_: Exception) {}
-                                        recorder = null
-                                        recording = false
-                                        status = "Recording interrupted. Tap to continue from sample " + (sampleCount + 1) + "."
+                                        status = "Voice enrollment failed: " + (e.message ?: "Please try again")
                                     } finally { enrolling = false }
                                 }
                             }
@@ -221,7 +214,7 @@ private fun ArchonApp() {
                     Spacer(Modifier.height(12.dp))
                     Text(status, color = Color(0xFF9AA8C1), fontSize = 12.sp, textAlign = TextAlign.Center)
                     Spacer(Modifier.weight(1f))
-                    Text("These are saved voice recordings for enrollment. They do not yet provide biometric owner verification.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
+                    Text("Three samples create an on-device voice profile. Voice matching is not a replacement for phone biometrics.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
                 } else {
                     Spacer(Modifier.height(55.dp))
                     Orb(Modifier.size(190.dp))
@@ -257,7 +250,7 @@ private fun ArchonApp() {
                         prefs.edit().putBoolean("configured", false).apply()
                     }, modifier = Modifier.fillMaxWidth()) { Text("Edit voice setup") }
                     Spacer(Modifier.weight(1f))
-                    Text("The wake-word engine listens locally in the foreground service. Command speech recognition starts only after your wake phrase.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
+                    Text("After the wake phrase, ARCHON checks your voice locally before accepting a command.", color = Color(0xFF68758D), fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(bottom = 18.dp))
                 }
                 if (page) {
                     Surface(color = Panel, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
@@ -278,7 +271,7 @@ private fun ArchonApp() {
         }
     }
     LaunchedEffect(sampleCount, phrase) {
-        if (sampleCount == 3 && phrase.isNotBlank()) {
+        if (sampleCount == 3 && phrase.isNotBlank() && OwnerVoiceProfile.isReady(context)) {
             prefs.edit().putBoolean("configured", true).putString("wake_phrase", phrase.trim()).apply()
             configured = true
         }
