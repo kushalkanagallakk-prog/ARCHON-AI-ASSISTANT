@@ -78,7 +78,7 @@ object OwnerVoiceProfile {
 
     fun createEmbedding(context: Context, samples: FloatArray): FloatArray {
         val speech = trimSilence(samples)
-        require(speech.size >= SAMPLE_RATE * 2) { "Please speak for at least 2 seconds clearly" }
+        require(speech.size >= SAMPLE_RATE * 12 / 10) { "No clear speech detected. Please speak the full sentence and try again." }
         val model = getExtractor(context)
         val stream = model.createStream()
         try {
@@ -156,13 +156,13 @@ object OwnerVoiceProfile {
             var energy = 0.0
             for (i in offset until end) energy += samples[i].toDouble() * samples[i].toDouble()
             val rms = sqrt(energy / (end - offset)).toFloat()
-            if (rms >= 0.008f) {
+            if (rms >= 0.012f) {
                 if (first < 0) first = offset
                 last = end
             }
             offset = end
         }
-        if (first < 0 || last <= first) return samples
+        if (first < 0 || last <= first) return FloatArray(0)
         val padding = SAMPLE_RATE / 5
         return samples.copyOfRange(maxOf(0, first - padding), minOf(samples.size, last + padding))
     }
