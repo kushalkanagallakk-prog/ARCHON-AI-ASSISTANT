@@ -77,6 +77,9 @@ object OwnerVoiceProfile {
     }
 
     fun createEmbedding(context: Context, samples: FloatArray): FloatArray {
+        require(hasEnoughSpeech(samples)) {
+            "No clear speech detected. Please speak the full sentence and try again."
+        }
         val speech = trimSilence(samples)
         require(speech.size >= SAMPLE_RATE * 12 / 10) { "No clear speech detected. Please speak the full sentence and try again." }
         val model = getExtractor(context)
@@ -145,6 +148,24 @@ object OwnerVoiceProfile {
         return similarity >= THRESHOLD
     }
 
+
+    private fun hasEnoughSpeech(samples: FloatArray): Boolean {
+        val frameSize = SAMPLE_RATE / 50 // 20 ms
+        var voicedFrames = 0
+        var peakRms = 0f
+        var offset = 0
+        while (offset < samples.size) {
+            val end = minOf(samples.size, offset + frameSize)
+            var energy = 0.0
+            for (i in offset until end) energy += samples[i].toDouble() * samples[i].toDouble()
+            val rms = sqrt(energy / (end - offset)).toFloat()
+            if (rms > peakRms) peakRms = rms
+            if (rms >= 0.012f) voicedFrames++
+            offset = end
+        }
+        // Require at least 1.2 seconds of active voice, not just a completed timer.
+        return voicedFrames >= 60 && peakRms >= 0.025f
+    }
 
     private fun trimSilence(samples: FloatArray): FloatArray {
         val frameSize = SAMPLE_RATE / 100
