@@ -16,12 +16,32 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: Download offline English wake-word model
+        run: |
+          set -euo pipefail
+          MODEL_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
+          curl -fL --retry 3 "$MODEL_URL" -o /tmp/archon-kws.tar.bz2
+          mkdir -p /tmp/archon-kws
+          tar -xjf /tmp/archon-kws.tar.bz2 -C /tmp/archon-kws
+          ENCODER="$(find /tmp/archon-kws -type f -name 'encoder-epoch-12-avg-2-chunk-16-left-64.onnx' -print -quit)"
+          test -n "$ENCODER"
+          MODEL_DIR="$(dirname "$ENCODER")"
+          DEST="app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+          mkdir -p "$DEST"
+          cp "$MODEL_DIR"/* "$DEST"/
+          test -s "$DEST/tokens.txt"
+          test -s "$DEST/encoder-epoch-12-avg-2-chunk-16-left-64.onnx"
+          test -s "$DEST/decoder-epoch-12-avg-2-chunk-16-left-64.onnx"
+          test -s "$DEST/joiner-epoch-12-avg-2-chunk-16-left-64.onnx"
+          du -sh "$DEST"
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
       - name: Build debug APK
         run: gradle --no-daemon assembleDebug
+      - name: Verify APK
+        run: test -s app/build/outputs/apk/debug/app-debug.apk
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
