@@ -28,7 +28,9 @@ jobs:
           MODEL_DIR="$(dirname "$ENCODER")"
           DEST="app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
           mkdir -p "$DEST"
-          cp "$MODEL_DIR"/* "$DEST"/
+          cp "$MODEL_DIR"/*.onnx "$DEST"/
+          cp "$MODEL_DIR"/tokens.txt "$DEST"/
+          if [ -f "$MODEL_DIR/keywords.txt" ]; then cp "$MODEL_DIR"/keywords.txt "$DEST"/; fi
           test -s "$DEST/tokens.txt"
           test -s "$DEST/encoder-epoch-12-avg-2-chunk-16-left-64.onnx"
           test -s "$DEST/decoder-epoch-12-avg-2-chunk-16-left-64.onnx"
