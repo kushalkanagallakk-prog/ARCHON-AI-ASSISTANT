@@ -2,6 +2,7 @@ package com.archon.aiassistant
 
 import android.app.Notification
 import android.app.NotificationChannel
+import android.app.PendingIntent
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
@@ -66,6 +67,12 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            preserveStopStatus = true
+            updateStatus("Assistant stopped by you")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         try {
             val notification = buildNotification("Starting ARCHON microphone service…")
             if (Build.VERSION.SDK_INT >= 29) {
@@ -385,15 +392,34 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
         commandRecognizer = null
     }
 
-    private fun buildNotification(message: String): Notification =
-        if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("ARCHON is active").setContentText(message).setOngoing(true).build()
-        else {
+    private fun buildNotification(message: String): Notification {
+        val openIntent = Intent(this, MainActivity::class.java)
+        val contentPendingIntent = PendingIntent.getActivity(
+            this, 100, openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = Intent(this, AssistantService::class.java).setAction(ACTION_STOP)
+        val stopPendingIntent = PendingIntent.getService(
+            this, 101, stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = if (Build.VERSION.SDK_INT >= 26) {
+            Notification.Builder(this, CHANNEL)
+        } else {
             @Suppress("DEPRECATION")
-            Notification.Builder(this).setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("ARCHON is active").setContentText(message).setOngoing(true).build()
+            Notification.Builder(this)
         }
+        return builder
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("ARCHON is active")
+            .setContentText(message)
+            .setContentIntent(contentPendingIntent)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .addAction(android.R.drawable.ic_media_pause, "Stop", stopPendingIntent)
+            .build()
+    }
 
     private fun stopWithStatus(message: String) {
         preserveStopStatus = true
@@ -433,6 +459,7 @@ class AssistantService : Service(), RecognitionListener, TextToSpeech.OnInitList
 
     companion object {
         const val ACTION_STATUS = "com.archon.aiassistant.ACTION_STATUS"
+        private const val ACTION_STOP = "com.archon.aiassistant.ACTION_STOP"
         const val EXTRA_STATUS = "assistant_status"
         private const val CHANNEL = "archon_assistant"
         private const val NOTIFICATION_ID = 42
