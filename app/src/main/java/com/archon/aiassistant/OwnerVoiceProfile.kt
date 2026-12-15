@@ -81,7 +81,7 @@ object OwnerVoiceProfile {
             "No clear speech detected. Please speak the full sentence and try again."
         }
         val speech = trimSilence(samples)
-        require(speech.size >= SAMPLE_RATE * 12 / 10) { "No clear speech detected. Please speak the full sentence and try again." }
+        require(speech.size >= SAMPLE_RATE * 15 / 10) { "No clear speech detected. Please speak the full sentence and try again." }
         val model = getExtractor(context)
         val stream = model.createStream()
         try {
@@ -150,21 +150,42 @@ object OwnerVoiceProfile {
 
 
     private fun hasEnoughSpeech(samples: FloatArray): Boolean {
+        if (samples.size < SAMPLE_RATE * 3) return false
         val frameSize = SAMPLE_RATE / 50 // 20 ms
-        var voicedFrames = 0
+        val frameLevels = ArrayList<Float>()
         var peakRms = 0f
         var offset = 0
         while (offset < samples.size) {
             val end = minOf(samples.size, offset + frameSize)
             var energy = 0.0
-            for (i in offset until end) energy += samples[i].toDouble() * samples[i].toDouble()
+            for (i in offset until end) {
+                val value = samples[i].toDouble()
+                energy += value * value
+            }
             val rms = sqrt(energy / (end - offset)).toFloat()
+            frameLevels.add(rms)
             if (rms > peakRms) peakRms = rms
-            if (rms >= 0.012f) voicedFrames++
             offset = end
         }
-        // Require at least 1.2 seconds of active voice, not just a completed timer.
-        return voicedFrames >= 60 && peakRms >= 0.025f
+
+        // Estimate the room/microphone noise floor from the quieter fifth of frames.
+        val sorted = frameLevels.sorted()
+        val noiseFloor = sorted[(sorted.size * 0.20f).toInt().coerceIn(0, sorted.lastIndex)]
+        val activeThreshold = maxOf(0.015f, noiseFloor * 2.5f)
+        val voicedLevels = frameLevels.filter { it >= activeThreshold }
+        val voicedFrames = voicedLevels.size
+        val voicedRatio = voicedFrames.toFloat() / frameLevels.size.toFloat()
+        val averageVoicedRms = voicedLevels.average().toFloat()
+        val levelSpread = if (voicedLevels.isEmpty()) 0f else
+            voicedLevels.maxOrNull()!! - voicedLevels.minOrNull()!!
+
+        // Require sustained, clearly above-noise speech energy with changing articulation.
+        // A fixed timer, quiet room hiss, or steady fan noise should not count as a sample.
+        return voicedFrames >= 75 &&
+            voicedRatio >= 0.25f &&
+            peakRms >= 0.035f &&
+            averageVoicedRms >= activeThreshold * 1.25f &&
+            levelSpread >= 0.008f
     }
 
     private fun trimSilence(samples: FloatArray): FloatArray {
@@ -177,7 +198,7 @@ object OwnerVoiceProfile {
             var energy = 0.0
             for (i in offset until end) energy += samples[i].toDouble() * samples[i].toDouble()
             val rms = sqrt(energy / (end - offset)).toFloat()
-            if (rms >= 0.012f) {
+            if (rms >= 0.015f) {
                 if (first < 0) first = offset
                 last = end
             }
