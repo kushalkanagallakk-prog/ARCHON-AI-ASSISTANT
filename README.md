@@ -1,18 +1,27 @@
-# ARCHON AI Assistant
+# ARCHON AI Assistant — V2 development
 
-A separate Android app project for a customizable, voice-first personal assistant. The original ARCHON repository is not modified.
+ARCHON is being rebuilt as a voice-first Android personal AI assistant.
 
-## Current foundation
-- Native Kotlin + Jetpack Compose Android application.
-- Minimal dark AI-inspired interface with animated assistant orb.
-- User-defined wake phrase field.
-- Three audio sample enrollment flow saved locally.
-- Foreground microphone service scaffold and GitHub Actions APK build.
+## V2 direction
+- Hey Google-style custom wake phrase and hands-free interaction.
+- Three successful owner voice enrollment samples, with real speech-quality validation.
+- On-device wake phrase detection and separate owner speaker verification.
+- Persistent microphone foreground service with a notification and explicit controls.
+- App UI may be closed while the foreground service remains active, subject to Android and OEM background restrictions.
+- Telugu, English, and code-mixed commands where supported by the speech and AI providers.
+- AI task planning plus a permissioned Android action registry.
+- Confirmation for consequential actions and clear reporting of actual execution results.
 
-## Important implementation status
-The three recordings are stored as an enrollment profile; they do **not** train a robust custom wake-word model or provide secure speaker verification. The current foreground service is a scaffold and does not yet detect the wake phrase or execute phone actions. Android restricts microphone foreground-service starts and background microphone use, especially on newer Android versions. Reliable screen-off wake detection requires an actual on-device wake-word engine/model and device-specific testing.
+## Development
+- `main` preserves the previous experimental implementation.
+- `archon-v2` is the clean V2 development line.
+- Read [ARCHON_V2_BLUEPRINT.md](ARCHON_V2_BLUEPRINT.md) for product requirements, architecture, state machine, safety rules, and release gates.
 
-The next implementation work is the custom wake-word detection pipeline, owner verification, online AI provider connection, and explicitly permissioned Android action integrations. Sensitive actions should use Android biometric/device confirmation; voice matching alone is not secure.
+## Important status
+The V2 branch has been created and its engineering blueprint and CI workflow are in place. This is not yet a completed assistant or a device-tested APK. Existing source code is still being replaced and validated milestone by milestone.
+
+## Android constraints
+Android requires explicit microphone permission and a user-visible foreground service notification. OS Force Stop, permission revocation, reboot, and OEM battery management can interrupt background operation. Voice matching is not a replacement for Android biometrics or device credentials.
 
 ## Build
-GitHub Actions builds a debug APK on every push to `main` and uploads it as an artifact.
+GitHub Actions builds a debug APK on pushes to `main` and `archon-v2`. A successful CI build confirms compilation only; device testing is required before calling a release ready.
